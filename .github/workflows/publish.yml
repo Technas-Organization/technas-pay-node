@@ -1,0 +1,30 @@
+# Publishes @technas/pay on npm at each vX.Y.Z tag, with provenance and no stored token:
+# npm trusts THIS workflow (trusted publishing, OIDC).
+# Public repository: GitHub-hosted machines only.
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11
+      - run: npm install
+      - run: npm test
+      - name: The tag is the version of the package
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm publish --provenance --access public
