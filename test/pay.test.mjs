@@ -937,3 +937,71 @@ test("grille des frais : getRates et rates lisent pays, réseaux, commission et 
   await pay.rates();
   assert.ok(urls[1].endsWith("/v1/rates"));
 });
+
+test("abonnement dégressif : prix de cette échéance, de la suivante, date limite de grâce", async () => {
+  const envoyes = [];
+  const REGLES = { step_pct: "10", floor_pct: "40", grace_days: 5, period_unit: "month", period_count: 1 };
+  const ABO = { id: "5f0c2c55-1f0e-4a77-9d1e-1c2b3a4d5e6f", offer: "mensuel", customer_ref: "eleve-42", state: "in_grace",
+    seniority: 2, paid_until: "2027-02-17T10:00:00Z", grace_until: "2027-02-22T10:00:00Z",
+    this_installment: { amount: "4000", currency: "XOF", discount_pct: "20", due_at: "2027-02-17T10:00:00Z" },
+    next_installment: { amount: "3500", currency: "XOF", discount_pct: "30" }, base_price: "5000", floor_price: "3000",
+    rules: REGLES, pending_payment_id: null, installments: [{ partner_payment_id: "p1", amount: "5000", currency: "XOF",
+      status: "paid", initiated_at: "2026-12-17T10:00:00Z", paid_at: "2026-12-17T10:01:00Z" }], cancelled_at: null };
+  const OFFRE = { slug: "mensuel", name: "Mensuel", currency: "XOF", base_price: "5000", floor_price: "3000", rules: REGLES,
+    is_active: true, schedule: [{ installment: 1, amount: "5000", discount_pct: "0" }, { installment: 2, amount: "4500", discount_pct: "10" }] };
+  const pay = createTechnasPay({
+    secret: SECRET,
+    fetch: async (url, init) => {
+      envoyes.push([url, init.method, init.body ? JSON.parse(init.body) : null]);
+      if (url.includes("/installments") && envoyes.length === 5) {
+        return Response.json({ code: "installment_amount_mismatch", message: "m", expected_amount: "4000", currency: "XOF" }, { status: 422 });
+      }
+      return Response.json(url.includes("/offers") ? OFFRE : ABO);
+    },
+  });
+  const o = await pay.createDegressiveOffer({ slug: "mensuel", basePrice: 5000, currency: "xof", graceDays: 5 });
+  assert.deepEqual(envoyes[0].slice(1), ["POST", { slug: "mensuel", base_price: 5000, currency: "XOF", grace_days: 5 }]);
+  assert.deepEqual([o.basePrice, o.floorPrice, o.rules.stepPct, o.schedule[1].amount], [5000, 3000, 10, 4500]);
+  await pay.getDegressiveOffer("mensuel");
+  assert.ok(envoyes[1][0].endsWith("/v1/degressive/offers/mensuel"));
+  const a = await pay.subscribeDegressive({ offer: "mensuel", customerRef: "eleve-42" });
+  assert.deepEqual(envoyes[2][2], { offer: "mensuel", customer_ref: "eleve-42" });
+  assert.deepEqual([a.state, a.thisInstallment.amount, a.nextInstallment.amount, a.graceUntil, a.rules.graceDays],
+    ["in_grace", 4000, 3500, "2027-02-22T10:00:00Z", 5]);
+  await pay.getDegressiveSubscription(a.id);
+  assert.ok(envoyes[3][0].endsWith(`/v1/degressive/subscriptions/${a.id}`));
+  await assert.rejects(pay.attachDegressiveInstallment(a.id, "pay_1"), (e) =>
+    e instanceof TechnasPayError && e.code === "installment_amount_mismatch" && e.details.expectedAmount === 4000);
+  assert.deepEqual(envoyes[4][2], { partner_payment_id: "pay_1" });
+  await pay.cancelDegressiveSubscription(a.id);
+  assert.ok(envoyes[5][0].endsWith(`/v1/degressive/subscriptions/${a.id}/cancel`) && envoyes[5][1] === "POST");
+  await assert.rejects(pay.getDegressiveSubscription("../payments"), (e) => e.code === "invalid_request");
+});
+
+test("prix par pays et ordre des moyens : numéro dans le corps, tous les moyens dans l'ordre du pays", async () => {
+  const envoyes = [];
+  const OFFRE = { country: "FR", detected_country: "FR", country_prices: { FR: { base_price: "9.99", currency: "EUR" } },
+    slug: "mensuel", name: "M", currency: "EUR", base_price: "9.99", floor_price: "5.99",
+    rules: { step_pct: "10", floor_pct: "40", grace_days: 5, period_unit: "month", period_count: 1 }, is_active: true, schedule: [] };
+  const pay = createTechnasPay({
+    secret: SECRET,
+    fetch: async (url, init) => {
+      envoyes.push([url, init.method, init.body ? JSON.parse(init.body) : null]);
+      if (url.includes("payment-methods")) return Response.json({ methods: [], networks: [], network_order: [],
+        method_order: ["mobile_money", "card"], method_order_settings: { FR: ["mobile_money"] } });
+      return Response.json(OFFRE);
+    },
+  });
+  const o = await pay.getDegressivePrice("mensuel", { phone: "+33612345678" });
+  assert.ok(envoyes[0][0].endsWith("/v1/degressive/offers/mensuel/price") && !envoyes[0][0].includes("33612"));
+  assert.deepEqual(envoyes[0][2], { phone: "+33612345678" });
+  assert.deepEqual([o.country, o.basePrice, o.countryPrices.FR], ["FR", 9.99, { basePrice: 9.99, currency: "EUR" }]);
+  await pay.setDegressiveCountryPrices("mensuel", { tg: { basePrice: 5000, currency: "xof" } });
+  assert.deepEqual(envoyes[1].slice(1), ["PUT", { country_prices: { TG: { base_price: 5000, currency: "XOF" } } }]);
+  await pay.subscribeDegressive({ offer: "mensuel", customerRef: "c1", country: "fr" });
+  assert.deepEqual(envoyes[2][2], { offer: "mensuel", customer_ref: "c1", country: "FR" });
+  const m = await pay.getPaymentMethods("FR");
+  assert.deepEqual([m.methodOrder, m.methodOrderSettings], [["mobile_money", "card"], { FR: ["mobile_money"] }]);
+  await pay.setPaymentMethods({ methodOrder: { FR: ["mobile_money", "card"] } });
+  assert.deepEqual(envoyes[4][2], { method_order: { FR: ["mobile_money", "card"] } });
+});

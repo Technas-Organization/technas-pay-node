@@ -75,6 +75,13 @@ export interface PaymentMethods {
   /** Réseaux ouverts, par pays, dans VOTRE ordre d'affichage ; `enabled` : votre réglage. */
   networks: { network: Network; name: string; country: string; currency: string | null; enabled: boolean }[];
   networkOrder: Network[];
+  /**
+   * TOUS les moyens, dans l'ordre du pays demandé (mobile money d'abord là où c'est l'usage, carte
+   * ailleurs, ou votre réglage). `null` tant que Technas n'a pas ouvert l'ordre par pays.
+   */
+  methodOrder: PaymentMethod[] | null;
+  /** Votre réglage d'ordre : `{ default?: […], TG?: […] }`. `null` si fermé. */
+  methodOrderSettings: Record<string, PaymentMethod[]> | null;
 }
 
 export interface AskForPaymentInput {
@@ -834,6 +841,8 @@ export class TechnasPayError extends Error {
       version?: string;
       /** `amount_too_low` : le plus petit montant possible (minimum du réseau, frais compris). */
       minimumAmount?: number;
+      /** `installment_amount_mismatch` (abonnement dégressif) : le prix de l'échéance à payer. */
+      expectedAmount?: number;
     } = {},
   ) {
     super(message);
@@ -1401,6 +1410,118 @@ async function dispatch(event: TechnasPayEvent, handlers: WebhookHandlers): Prom
   // Un type inconnu est acquitté : il ne doit pas être relivré pendant trois jours.
 }
 
+// ─── abonnement dégressif par ancienneté ──────────────────────────────────
+
+/** Les réglages d'une offre dégressive : copiés sur l'abonné le jour de son inscription. */
+export interface DegressiveRules {
+  /** Remise gagnée à chaque échéance payée, en % du prix de départ (10). */
+  stepPct: number;
+  /** Remise maximale, en % (40) : le plancher. */
+  floorPct: number;
+  /** Jours de grâce après une échéance ratée ; au-delà, retour au prix de départ (5). */
+  graceDays: number;
+  periodUnit: "day" | "week" | "month";
+  periodCount: number;
+}
+
+export interface DegressiveOffer {
+  /** Avec `getDegressivePrice` : le pays dont le prix est rendu (`null` : prix par défaut). */
+  country: string | null;
+  /** `getDegressivePrice` : le pays déduit (donné, ou indicatif du numéro), même sans prix propre. */
+  detectedCountry: string | null;
+  /** Un prix et une devise par pays ; un pays absent paie le prix par défaut. */
+  countryPrices: Record<string, { basePrice: number; currency: string }>;
+  slug: string;
+  name: string;
+  currency: string;
+  basePrice: number;
+  floorPrice: number;
+  rules: DegressiveRules;
+  isActive: boolean;
+  /** La suite des prix, de la 1re échéance jusqu'au plancher : à afficher avant l'inscription. */
+  schedule: { installment: number; amount: number; discountPct: number }[];
+}
+
+export type DegressiveState = "new" | "up_to_date" | "in_grace" | "reset" | "cancelled";
+
+export interface DegressiveSubscription {
+  id: string;
+  /** Le pays dont le prix a été retenu à l'inscription (`null` : prix par défaut). */
+  country: string | null;
+  offer: string;
+  customerRef: string;
+  /** `in_grace` : échéance ratée, ancienneté gardée jusqu'à `graceUntil`. `reset` : retour au prix de départ. */
+  state: DegressiveState;
+  /** Échéances payées d'affilée. */
+  seniority: number;
+  paidUntil: string | null;
+  /** Date limite : payer avant garde l'ancienneté, après on repart du prix de départ. */
+  graceUntil: string | null;
+  /** Le prix à payer maintenant. `null` si résilié. */
+  thisInstallment: { amount: number; currency: string; discountPct: number; dueAt: string } | null;
+  /** Le prix de la suivante, si celle-ci est payée à temps. `null` si résilié. */
+  nextInstallment: { amount: number; currency: string; discountPct: number } | null;
+  basePrice: number;
+  floorPrice: number;
+  rules: DegressiveRules;
+  /** Un paiement rattaché encore en cours : attendez-le avant d'en rattacher un autre. */
+  pendingPaymentId: string | null;
+  installments: { paymentId: string; amount: number; currency: string; status: "pending" | "paid" | "failed";
+    initiatedAt: string; paidAt: string | null }[];
+  cancelledAt: string | null;
+}
+
+export interface CreateDegressiveOfferInput {
+  slug: string;
+  name?: string;
+  basePrice: number;
+  currency: string;
+  stepPct?: number;
+  floorPct?: number;
+  graceDays?: number;
+  periodUnit?: "day" | "week" | "month";
+  periodCount?: number;
+  /** `{ TG: { basePrice: 5000, currency: "XOF" }, FR: { basePrice: 9.99, currency: "EUR" } }`. */
+  countryPrices?: Record<string, { basePrice: number; currency: string }>;
+}
+
+function countryPricesBody(prices: Record<string, { basePrice: number; currency: string }>) {
+  return Object.fromEntries(Object.entries(prices).map(([cc, v]) =>
+    [cc.trim().toUpperCase(), { base_price: v.basePrice, currency: v.currency.trim().toUpperCase() }]));
+}
+
+function parseDegressiveRules(r: any): DegressiveRules {
+  return { stepPct: Number(r.step_pct), floorPct: Number(r.floor_pct), graceDays: r.grace_days,
+    periodUnit: r.period_unit, periodCount: r.period_count };
+}
+
+function parseDegressiveOffer(raw: any): DegressiveOffer {
+  return {
+    country: raw.country ?? null, detectedCountry: raw.detected_country ?? null,
+    countryPrices: Object.fromEntries(Object.entries(raw.country_prices ?? {}).map(([cc, v]: [string, any]) =>
+      [cc, { basePrice: Number(v.base_price), currency: v.currency }])),
+    slug: raw.slug, name: raw.name, currency: raw.currency, basePrice: Number(raw.base_price),
+    floorPrice: Number(raw.floor_price), rules: parseDegressiveRules(raw.rules), isActive: raw.is_active,
+    schedule: (raw.schedule ?? []).map((l: any) => ({ installment: l.installment, amount: Number(l.amount),
+      discountPct: Number(l.discount_pct) })),
+  };
+}
+
+function parseDegressiveSubscription(raw: any): DegressiveSubscription {
+  const tranche = (t: any) => t && { amount: Number(t.amount), currency: t.currency, discountPct: Number(t.discount_pct) };
+  return {
+    id: raw.id, country: raw.country ?? null, offer: raw.offer, customerRef: raw.customer_ref, state: raw.state, seniority: raw.seniority,
+    paidUntil: raw.paid_until ?? null, graceUntil: raw.grace_until ?? null,
+    thisInstallment: raw.this_installment ? { ...tranche(raw.this_installment), dueAt: raw.this_installment.due_at } : null,
+    nextInstallment: raw.next_installment ? tranche(raw.next_installment) : null,
+    basePrice: Number(raw.base_price), floorPrice: Number(raw.floor_price), rules: parseDegressiveRules(raw.rules),
+    pendingPaymentId: raw.pending_payment_id ?? null,
+    installments: (raw.installments ?? []).map((e: any) => ({ paymentId: e.partner_payment_id, amount: Number(e.amount),
+      currency: e.currency, status: e.status, initiatedAt: e.initiated_at, paidAt: e.paid_at ?? null })),
+    cancelledAt: raw.cancelled_at ?? null,
+  };
+}
+
 export function createTechnasPay(options: TechnasPayOptions) {
   // Lu au premier appel : `next build` importe ce module sans les variables de production.
   let parsed: ParsedSecret | undefined;
@@ -1453,6 +1574,7 @@ export function createTechnasPay(options: TechnasPayOptions) {
           ...(data?.console_url !== undefined ? { consoleUrl: data.console_url } : {}),
           ...(data?.version !== undefined ? { version: data.version } : {}),
           ...(data?.minimum_amount !== undefined ? { minimumAmount: data.minimum_amount } : {}),
+          ...(data?.expected_amount !== undefined ? { expectedAmount: Number(data.expected_amount) } : {}),
         },
       );
     }
@@ -1668,7 +1790,8 @@ export function createTechnasPay(options: TechnasPayOptions) {
     async getPaymentMethods(country?: string): Promise<PaymentMethods> {
       const q = country ? `?country=${encodeURIComponent(country.trim().toUpperCase())}` : "";
       const r = await call<any>("GET", `/v1/payment-methods${q}`);
-      return { methods: r.methods ?? [], networks: r.networks ?? [], networkOrder: r.network_order ?? [] };
+      return { methods: r.methods ?? [], networks: r.networks ?? [], networkOrder: r.network_order ?? [],
+        methodOrder: r.method_order ?? null, methodOrderSettings: r.method_order_settings ?? null };
     },
 
     /**
@@ -1679,13 +1802,17 @@ export function createTechnasPay(options: TechnasPayOptions) {
       methods?: PaymentMethod[] | null;
       networks?: Network[] | null;
       networkOrder?: Network[];
+      /** Ordre des moyens par pays (`default` ou code pays). Un ordre, jamais un filtre. */
+      methodOrder?: Record<string, PaymentMethod[]>;
     }): Promise<PaymentMethods> {
       const r = await call<any>("PUT", "/v1/payment-methods", {
         ...(input.methods !== undefined ? { methods: input.methods } : {}),
         ...(input.networks !== undefined ? { networks: input.networks } : {}),
         ...(input.networkOrder !== undefined ? { network_order: input.networkOrder } : {}),
+        ...(input.methodOrder !== undefined ? { method_order: input.methodOrder } : {}),
       });
-      return { methods: r.methods ?? [], networks: r.networks ?? [], networkOrder: r.network_order ?? [] };
+      return { methods: r.methods ?? [], networks: r.networks ?? [], networkOrder: r.network_order ?? [],
+        methodOrder: r.method_order ?? null, methodOrderSettings: r.method_order_settings ?? null };
     },
 
     async setCountryRules(rules: { allowed?: string[] | null; excluded?: string[] }): Promise<{ allowed: string[] | null; excluded: string[] }> {
@@ -1795,6 +1922,80 @@ export function createTechnasPay(options: TechnasPayOptions) {
     /** Même chose que `displayPrice`. */
     async getDisplayPrice(input: DisplayPriceInput): Promise<DisplayPrice> {
       return api.displayPrice(input);
+    },
+
+    // ─── abonnement dégressif (fermé tant que Technas ne l'a pas ouvert sur votre compte :
+    // `degressive_disabled` ou `degressive_not_enabled`, HTTP 403) ───
+
+    /** Crée une offre dégressive : -`stepPct` % à chaque échéance payée, jusqu'à -`floorPct` %. */
+    async createDegressiveOffer(input: CreateDegressiveOfferInput): Promise<DegressiveOffer> {
+      return parseDegressiveOffer(await call<any>("POST", "/v1/degressive/offers", {
+        slug: input.slug,
+        ...(input.name ? { name: input.name } : {}),
+        base_price: input.basePrice,
+        currency: input.currency.trim().toUpperCase(),
+        ...(input.stepPct !== undefined ? { step_pct: input.stepPct } : {}),
+        ...(input.floorPct !== undefined ? { floor_pct: input.floorPct } : {}),
+        ...(input.graceDays !== undefined ? { grace_days: input.graceDays } : {}),
+        ...(input.periodUnit ? { period_unit: input.periodUnit } : {}),
+        ...(input.periodCount !== undefined ? { period_count: input.periodCount } : {}),
+        ...(input.countryPrices ? { country_prices: countryPricesBody(input.countryPrices) } : {}),
+      }));
+    },
+
+    async listDegressiveOffers(): Promise<DegressiveOffer[]> {
+      return (await call<any[]>("GET", "/v1/degressive/offers")).map(parseDegressiveOffer);
+    },
+
+    /** L'offre et `schedule`, la suite des prix jusqu'au plancher. */
+    async getDegressiveOffer(slug: string): Promise<DegressiveOffer> {
+      return parseDegressiveOffer(await call<any>("GET", `/v1/degressive/offers/${encodeURIComponent(slug)}`));
+    },
+
+    /**
+     * L'offre au prix du pays de l'acheteur : `country`, sinon l'indicatif de `phone` (« +228… »),
+     * sinon le prix par défaut. Le numéro part dans le corps, jamais dans l'URL.
+     */
+    async getDegressivePrice(slug: string, buyer: { country?: string; phone?: string } = {}): Promise<DegressiveOffer> {
+      return parseDegressiveOffer(await call<any>("POST", `/v1/degressive/offers/${encodeURIComponent(slug)}/price`, {
+        ...(buyer.country ? { country: buyer.country.trim().toUpperCase() } : {}),
+        ...(buyer.phone ? { phone: buyer.phone } : {}),
+      }));
+    },
+
+    /** Remplace les prix par pays. Les abonnés déjà inscrits gardent leur prix. */
+    async setDegressiveCountryPrices(slug: string,
+      countryPrices: Record<string, { basePrice: number; currency: string }>): Promise<DegressiveOffer> {
+      return parseDegressiveOffer(await call<any>("PUT", `/v1/degressive/offers/${encodeURIComponent(slug)}/country-prices`,
+        { country_prices: countryPricesBody(countryPrices) }));
+    },
+
+    /** Inscrit votre client (`customerRef`, votre identifiant) à une offre, au prix de son pays. Idempotent. */
+    async subscribeDegressive(input: { offer: string; customerRef: string; country?: string; phone?: string }): Promise<DegressiveSubscription> {
+      return parseDegressiveSubscription(await call<any>("POST", "/v1/degressive/subscriptions", {
+        offer: input.offer, customer_ref: input.customerRef,
+        ...(input.country ? { country: input.country.trim().toUpperCase() } : {}),
+        ...(input.phone ? { phone: input.phone } : {}),
+      }));
+    },
+
+    /** Prix de cette échéance, prix de la suivante, date limite de grâce. À afficher AVANT le paiement. */
+    async getDegressiveSubscription(id: string): Promise<DegressiveSubscription> {
+      return parseDegressiveSubscription(await call<any>("GET", `/v1/degressive/subscriptions/${paymentSegment(id)}`));
+    },
+
+    /**
+     * Rattache un paiement créé par `askForPayment` avec EXACTEMENT `thisInstallment.amount`.
+     * `installment_amount_mismatch` : `error.details.expectedAmount` donne le bon prix.
+     * Un paiement qui échoue ne fait rien perdre : relancez-en un, seul le délai de grâce tranche.
+     */
+    async attachDegressiveInstallment(id: string, paymentId: string): Promise<DegressiveSubscription> {
+      return parseDegressiveSubscription(await call<any>("POST",
+        `/v1/degressive/subscriptions/${paymentSegment(id)}/installments`, { partner_payment_id: paymentId }));
+    },
+
+    async cancelDegressiveSubscription(id: string): Promise<DegressiveSubscription> {
+      return parseDegressiveSubscription(await call<any>("POST", `/v1/degressive/subscriptions/${paymentSegment(id)}/cancel`, {}));
     },
 
     /**
