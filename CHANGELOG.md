@@ -1,5 +1,12 @@
 # Changelog
 
+## Non publié
+
+Abonnement dégressif par ancienneté (fermé tant que Technas ne l'a pas ouvert sur votre compte : 403 `degressive_disabled` ou `degressive_not_enabled`) :
+- `pay.createDegressiveOffer({ slug, basePrice, currency, stepPct?, floorPct?, graceDays?, periodUnit?, periodCount? })`, `listDegressiveOffers()`, `getDegressiveOffer(slug)` (avec `schedule`, la suite des prix jusqu'au plancher) ;
+- `pay.subscribeDegressive({ offer, customerRef })` et `getDegressiveSubscription(id)` : `thisInstallment` (prix à payer maintenant), `nextInstallment` (prix de la suivante si celle-ci est payée à temps), `graceUntil` (au-delà, retour au prix de départ), `state` (`new`, `up_to_date`, `in_grace`, `reset`, `cancelled`) ;
+- `pay.attachDegressiveInstallment(id, paymentId)` : rattache un paiement de `askForPayment` créé avec exactement `thisInstallment.amount` ; `installment_amount_mismatch` donne `error.details.expectedAmount` ; `cancelDegressiveSubscription(id)`.
+
 ## 0.19.0 — 2026-11-24
 
 Un prix affiché fixe, et la grille des frais :
