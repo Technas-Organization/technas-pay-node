@@ -977,3 +977,31 @@ test("abonnement dégressif : prix de cette échéance, de la suivante, date lim
   assert.ok(envoyes[5][0].endsWith(`/v1/degressive/subscriptions/${a.id}/cancel`) && envoyes[5][1] === "POST");
   await assert.rejects(pay.getDegressiveSubscription("../payments"), (e) => e.code === "invalid_request");
 });
+
+test("prix par pays et ordre des moyens : numéro dans le corps, tous les moyens dans l'ordre du pays", async () => {
+  const envoyes = [];
+  const OFFRE = { country: "FR", detected_country: "FR", country_prices: { FR: { base_price: "9.99", currency: "EUR" } },
+    slug: "mensuel", name: "M", currency: "EUR", base_price: "9.99", floor_price: "5.99",
+    rules: { step_pct: "10", floor_pct: "40", grace_days: 5, period_unit: "month", period_count: 1 }, is_active: true, schedule: [] };
+  const pay = createTechnasPay({
+    secret: SECRET,
+    fetch: async (url, init) => {
+      envoyes.push([url, init.method, init.body ? JSON.parse(init.body) : null]);
+      if (url.includes("payment-methods")) return Response.json({ methods: [], networks: [], network_order: [],
+        method_order: ["mobile_money", "card"], method_order_settings: { FR: ["mobile_money"] } });
+      return Response.json(OFFRE);
+    },
+  });
+  const o = await pay.getDegressivePrice("mensuel", { phone: "+33612345678" });
+  assert.ok(envoyes[0][0].endsWith("/v1/degressive/offers/mensuel/price") && !envoyes[0][0].includes("33612"));
+  assert.deepEqual(envoyes[0][2], { phone: "+33612345678" });
+  assert.deepEqual([o.country, o.basePrice, o.countryPrices.FR], ["FR", 9.99, { basePrice: 9.99, currency: "EUR" }]);
+  await pay.setDegressiveCountryPrices("mensuel", { tg: { basePrice: 5000, currency: "xof" } });
+  assert.deepEqual(envoyes[1].slice(1), ["PUT", { country_prices: { TG: { base_price: 5000, currency: "XOF" } } }]);
+  await pay.subscribeDegressive({ offer: "mensuel", customerRef: "c1", country: "fr" });
+  assert.deepEqual(envoyes[2][2], { offer: "mensuel", customer_ref: "c1", country: "FR" });
+  const m = await pay.getPaymentMethods("FR");
+  assert.deepEqual([m.methodOrder, m.methodOrderSettings], [["mobile_money", "card"], { FR: ["mobile_money"] }]);
+  await pay.setPaymentMethods({ methodOrder: { FR: ["mobile_money", "card"] } });
+  assert.deepEqual(envoyes[4][2], { method_order: { FR: ["mobile_money", "card"] } });
+});
